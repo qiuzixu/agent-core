@@ -50,6 +50,7 @@ from agent_core.middleware import (
     ParallelToolPolicy,
 )
 from agent_core.model import ContextUsage, ModelAdapter, StreamChunk
+from agent_core.prompts.templates import PromptTemplate
 from agent_core.protocol.messages import (
     Message,
     assistant_message,
@@ -130,6 +131,19 @@ class _SafeFormatDict(dict[str, Any]):
     def __missing__(self, key: str) -> str:
         return "{" + key + "}"
 
+def _template_text(template: str | PromptTemplate | None) -> str:
+    """把模板参数统一成字符串原文。
+
+    提示词热更新后，调用方（例如 vanilla 的 deps）会直接传 ``PromptTemplate``
+    对象；运行时只按字符串模板做 ``format_map``，对象没有该方法会抛
+    AttributeError。这里统一取 ``content``，None 视为未配置模板。
+    """
+    if template is None:
+        return ""
+    if isinstance(template, PromptTemplate):
+        return template.content
+    return template
+
 class ReActAgent:
     """手写 ReAct 循环的 tool-calling agent。"""
 
@@ -149,12 +163,12 @@ class ReActAgent:
         thread_id: str = "default",
         max_repeated_tool_calls: int = 3,
         parallel_policy: ParallelToolPolicy | None = None,
-        memory_context_template: str | None = None,
+        memory_context_template: str | PromptTemplate | None = None,
     ) -> None:
         self._llm = llm
         self._tool_executor = tool_executor
         self._system_prompt = system_prompt
-        self._memory_context_template = memory_context_template
+        self._memory_context_template = _template_text(memory_context_template)
         self._tool_definitions = tool_definitions
         self._max_iterations = max_iterations
         self._max_tool_calls = max_tool_calls
@@ -666,7 +680,11 @@ class ReActAgent:
         if memory_context:
             if self._memory_context_template:
                 user_content = self._memory_context_template.format_map(
-                    _SafeFormatDict(memory_context=memory_context, history=memory_context, user_input=user_input)
+                    _SafeFormatDict(
+                        memory_context=memory_context,
+                        history=memory_context,
+                        user_input=user_input,
+                    )
                 )
             else:
                 user_content = f"会话相关记忆：\n{memory_context}\n\n用户问题：{user_input}"
