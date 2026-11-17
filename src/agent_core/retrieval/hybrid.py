@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
@@ -56,7 +57,8 @@ class HybridRetriever:
             access=access,
             metadata=metadata,
         )
-        if hasattr(keyword_added, "__await__"):
+        # 兼容同步与异步实现；isawaitable 让类型检查器正确收窄联合类型。
+        if inspect.isawaitable(keyword_added):
             saved.extend(await keyword_added)
         else:
             saved.extend(keyword_added)
@@ -66,7 +68,7 @@ class HybridRetriever:
             access=access,
             metadata=metadata,
         )
-        if hasattr(vector_added, "__await__"):
+        if inspect.isawaitable(vector_added):
             saved.extend(await vector_added)
         else:
             saved.extend(vector_added)

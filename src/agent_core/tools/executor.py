@@ -334,7 +334,11 @@ class ToolExecutor:
             if not operation_claimed or operation_saving or self._operation_store is None:
                 return
             if spec is not None and not spec.idempotent:
-                mark_uncertain = getattr(self._operation_store, "mark_uncertain", None)
+                # getattr 动态分发返回 object，显式标注协程回调类型。
+                mark_uncertain = cast(
+                    "Callable[..., Awaitable[None]] | None",
+                    getattr(self._operation_store, "mark_uncertain", None),
+                )
                 if callable(mark_uncertain):
                     await mark_uncertain(
                         operation_id or "", tool_name=tool_name, arguments_hash=arguments_hash
@@ -342,7 +346,11 @@ class ToolExecutor:
                 operation_uncertain = True
                 operation_claimed = False
                 return
-            release = getattr(self._operation_store, "release", None)
+            # getattr 动态分发返回 object，显式标注协程回调类型。
+            release = cast(
+                "Callable[..., Awaitable[None]] | None",
+                getattr(self._operation_store, "release", None),
+            )
             if callable(release):
                 await release(operation_id or "")
             operation_claimed = False
@@ -360,15 +368,16 @@ class ToolExecutor:
             async def invoke_once() -> ToolResult:
                 nonlocal operation_claimed, operation_saving
                 if self._operation_store is not None and operation_id is not None:
-                    claim = getattr(self._operation_store, "claim", None)
+                    # getattr 动态分发返回 object，显式标注协程回调类型。
+                    claim = cast(
+                        "Callable[..., Awaitable[tuple[bool, ToolResult | None]]] | None",
+                        getattr(self._operation_store, "claim", None),
+                    )
                     if callable(claim):
-                        owner, cached = cast(
-                            tuple[bool, ToolResult | None],
-                            await claim(
-                                operation_id,
-                                tool_name=tool_name,
-                                arguments_hash=arguments_hash,
-                            ),
+                        owner, cached = await claim(
+                            operation_id,
+                            tool_name=tool_name,
+                            arguments_hash=arguments_hash,
                         )
                         if not owner and cached is None:
                             return ToolResult(

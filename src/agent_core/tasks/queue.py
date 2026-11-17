@@ -148,8 +148,10 @@ class RabbitMQTaskQueue(TaskQueue):
         if self._connection is None or self._connection.is_closed:
             import aio_pika
 
-            self._connection = await aio_pika.connect_robust(self._url)
-            channel = await self._connection.channel()
+            # 用局部变量持有连接，避免 Optional 属性访问误报。
+            connection = await aio_pika.connect_robust(self._url)
+            self._connection = connection
+            channel = await connection.channel()
             await channel.set_qos(prefetch_count=self._prefetch)
             await channel.declare_queue(self._dlq_name, durable=True)
             await self._ensure_business_queue(channel, self._queue_name)

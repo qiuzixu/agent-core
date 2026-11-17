@@ -192,6 +192,7 @@ class ToolOperationStore(Protocol):
         arguments_hash: str,
     ) -> tuple[bool, ToolResult | None]:
         """原子认领操作；返回 (当前调用方是否获得执行权, 已有结果)。"""
+        ...
 
     async def get(
         self,

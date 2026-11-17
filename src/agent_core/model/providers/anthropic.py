@@ -241,7 +241,8 @@ class AnthropicProvider:
                 async for event in stream:
                     # 不依赖 SDK 私有事件类名，兼容 anthropic 不同版本的事件对象。
                     if hasattr(event, "content_block"):
-                        block = event.content_block
+                        # 不直访属性：事件联合类型中仅部分成员携带该字段，鸭子类型取值。
+                        block = getattr(event, "content_block", None)
                         if getattr(block, "type", None) == "tool_use":
                             block_id = str(getattr(event, "index", len(tool_call_accum)))
                             tool_call_accum[block_id] = {
@@ -251,7 +252,7 @@ class AnthropicProvider:
                             }
 
                     if hasattr(event, "delta"):
-                        delta = event.delta
+                        delta = getattr(event, "delta", None)
                         # 取值经 getattr 而非属性直访：delta 在不同 SDK 版本下的
                         # 类型联合不同（mypy 按 union-attr 检查），鸭子类型取值
                         # 既保持跨版本兼容，也让类型检查可静态通过。

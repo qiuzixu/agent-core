@@ -13,9 +13,9 @@ stream() 方法的工具调用处理：
 
 共享内核与策略点：
 - ``run`` / ``stream`` 是两个薄包装，只负责 Run 生命周期收口（状态、事件、异常）。
-- 消息构造、checkpoint 恢复、中间件 before/after、工具预算守卫、工具执行和
-  checkpoint 保存只在私有异步生成器 ``_iterate`` 中实现一次。
-- 两条路径的差异点集中在 ``_LoopMode``：非流式一轮调用 ``llm.chat``；
+- ``_iterate`` 统一负责消息构造、checkpoint 恢复、中间件、工具预算与循环调度；
+  模型轮次和工具批处理分别交给包内辅助模块执行。
+- 两条路径的差异点集中在 ``react_model._LoopMode``：非流式一轮调用 ``llm.chat``；
   流式一轮消费 ``llm.stream_chat``，文本增量经 ``_LoopEvent.text_delta``
   逐块向上游转发，tool_calls 增量按 ID 归并后组装成 assistant 消息。
   流式"已发文本不可重试"的守卫也由内核依据 text_delta 是否非空统一执行。
@@ -33,16 +33,11 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from agent_core.checkpoint import Checkpointer
 from agent_core.compaction.region import estimate_input_tokens
-from agent_core.errors import (
-    ModelInvocationError,
-    ModelOutputValidationError,
-    ToolOperationUncertainError,
-)
+from agent_core.errors import ModelOutputValidationError
 from agent_core.middleware import (
     Middleware,
     MiddlewareAction,
@@ -50,61 +45,22 @@ from agent_core.middleware import (
     MiddlewareManager,
     ParallelToolPolicy,
 )
-from agent_core.model import ContextUsage, ModelAdapter, StreamChunk
+from agent_core.model import ContextUsage, ModelAdapter
 from agent_core.prompts.templates import PromptTemplate
 from agent_core.protocol.messages import (
     Message,
-    assistant_message,
     system_message,
-    tool_message,
     user_message,
 )
 from agent_core.protocol.runtime import RunContext, RunStatus
 from agent_core.runtime.modes import AgentMode
+from agent_core.runtime.react_checkpoint import messages_from_checkpoint
+from agent_core.runtime.react_model import _RUN_MODE, _STREAM_MODE, ModelRoundRunner, _LoopMode
+from agent_core.runtime.react_tools import ToolBatchRunner
 from agent_core.runtime.state import transition_run_status
-from agent_core.tools import ToolExecutor, ToolResult
+from agent_core.tools import ToolExecutor
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class _LoopMode:
-    """run / stream 两条路径的差异点。
-
-    共享内核 ``_iterate`` 只通过该模式对象感知两条路径的区别：
-    - 模型一轮调用的实现方式（``streaming`` 分派到 ``_chat_round`` /
-      ``_stream_round``）；
-    - 用户可见的错误文案与日志标识（``label`` / ``invocation_failure``）。
-    对外行为由 ``run`` / ``stream`` 两个薄包装保持不变。
-    """
-
-    streaming: bool
-    # 日志文案中的路径标识：普通路径为空，流式路径为 "流式"。
-    label: str
-    # 模型调用失败文案中"轮"之后、冒号之前的片段，保持历史措辞逐字不变。
-    invocation_failure: str
-
-    @property
-    def empty_final_error(self) -> str:
-        """最终响应为空（无工具调用也没有文本）的失败文案。"""
-        return f"ReAct agent {self.label}最终响应为空，不能使用上一轮中间文本作为答案。"
-
-    @property
-    def missing_answer_error(self) -> str:
-        """循环结束仍未提取到有效回答的失败文案。"""
-        return f"ReAct agent {self.label}未能提取到有效回答。"
-
-    def invocation_error(self, iteration: int, exc: Exception) -> ModelInvocationError:
-        """构造一轮模型调用的失败异常，保持历史措辞逐字不变。"""
-        return ModelInvocationError(
-            f"ReAct agent 第 {iteration + 1} 轮{self.invocation_failure}：{exc}"
-        )
-
-
-# 普通路径：一轮模型调用 = llm.chat，无文本增量。
-_RUN_MODE = _LoopMode(streaming=False, label="", invocation_failure=" LLM 调用失败")
-# 流式路径：一轮模型调用 = llm.stream_chat，文本增量逐块转发。
-_STREAM_MODE = _LoopMode(streaming=True, label="流式", invocation_failure="流式调用失败")
 
 
 @dataclass(frozen=True)
@@ -120,7 +76,6 @@ class _LoopEvent:
     answer: str | None = None
 
 
-
 class _SafeFormatDict(dict[str, Any]):
     """str.format_map 安全字典：未知占位符原样保留，不抛 KeyError。
 
@@ -131,6 +86,7 @@ class _SafeFormatDict(dict[str, Any]):
 
     def __missing__(self, key: str) -> str:
         return "{" + key + "}"
+
 
 def _template_text(template: str | PromptTemplate | None) -> str:
     """把模板参数统一成字符串原文。
@@ -144,6 +100,7 @@ def _template_text(template: str | PromptTemplate | None) -> str:
     if isinstance(template, PromptTemplate):
         return template.content
     return template
+
 
 class ReActAgent:
     """手写 ReAct 循环的 tool-calling agent。"""
@@ -167,7 +124,6 @@ class ReActAgent:
         memory_context_template: str | PromptTemplate | None = None,
     ) -> None:
         self._llm = llm
-        self._tool_executor = tool_executor
         self._system_prompt = system_prompt
         self._memory_context_template = _template_text(memory_context_template)
         self._tool_definitions = tool_definitions
@@ -176,6 +132,14 @@ class ReActAgent:
         self._max_repeated_tool_calls = max(0, int(max_repeated_tool_calls))
         self._parallel_policy = parallel_policy or ParallelToolPolicy.from_env()
         self._middleware_manager = MiddlewareManager(middleware)
+        self._model_runner = ModelRoundRunner(llm, tool_definitions, self._middleware_manager)
+        self._tool_runner = ToolBatchRunner(
+            tool_executor,
+            self._middleware_manager,
+            self._parallel_policy,
+            thread_id,
+            self._persist_tool_progress,
+        )
         self._checkpointer = checkpointer
         self._thread_id = thread_id
 
@@ -343,7 +307,7 @@ class ReActAgent:
         #    有 checkpoint.messages 时继续使用完整历史；否则由 system + memory + 用户输入构造。
         checkpoint = checkpoint_state or {}
         messages = (
-            self._messages_from_checkpoint(checkpoint)
+            messages_from_checkpoint(checkpoint)
             if checkpoint.get("messages")
             else self._build_initial_messages(user_input, memory_context)
         )
@@ -375,16 +339,15 @@ class ReActAgent:
                 emit=run_context.emit,
             )
             # 然后补执行之前未完成的工具（只重放 pending 集合，已完成的不重放）：
-            messages = await self._execute_tools(pending_tool_calls, messages, restore_ctx, run_context)
+            messages = await self._tool_runner.execute(pending_tool_calls, messages, restore_ctx, run_context)
             # 恢复路径短路：如果有 direct_to_client 结果，跳过后续 LLM 循环直接返回。
             direct_payload = restore_ctx.metadata.pop("_direct_to_client_result", None)
             if direct_payload is not None:
                 import json as _json
+
                 value = direct_payload.get("value")
                 last_answer = (
-                    _json.dumps(value, ensure_ascii=False)
-                    if isinstance(value, dict)
-                    else str(value or "")
+                    _json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else str(value or "")
                 )
                 start_iteration = self._max_iterations  # 跳过主循环，直接走到最终 yield
             else:
@@ -427,7 +390,7 @@ class ReActAgent:
             # 文本增量逐块转发给调用方，tool_calls 增量按 ID 归并。
             response: Message | None = None
             text_parts: list[str] = []
-            async for item in self._model_round(mode, messages, iteration, ctx, run_context):
+            async for item in self._model_runner.run(mode, messages, iteration, ctx, run_context):
                 if isinstance(item, Message):
                     response = item
                 elif item.text:
@@ -503,16 +466,15 @@ class ReActAgent:
                     [tc["name"] for tc in response.tool_calls],
                 )
             # 执行工具调用
-            messages = await self._execute_tools(response.tool_calls, messages, ctx, run_context)
+            messages = await self._tool_runner.execute(response.tool_calls, messages, ctx, run_context)
             # direct_to_client 短路：工具声明"结果直接给客户端"时跳过 LLM 生成。
             direct_payload = ctx.metadata.pop("_direct_to_client_result", None)
             if direct_payload is not None:
                 import json as _json
+
                 value = direct_payload.get("value")
                 last_answer = (
-                    _json.dumps(value, ensure_ascii=False)
-                    if isinstance(value, dict)
-                    else str(value or "")
+                    _json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else str(value or "")
                 )
                 logger.debug(
                     "ReAct 工具 %s 声明 direct_to_client，跳过 LLM 生成直接返回",
@@ -543,109 +505,6 @@ class ReActAgent:
             raise ModelOutputValidationError(mode.missing_answer_error)
 
         yield _LoopEvent(answer=last_answer)
-
-    async def _model_round(
-        self,
-        mode: _LoopMode,
-        messages: list[Message],
-        iteration: int,
-        ctx: MiddlewareContext,
-        runtime_context: RunContext,
-    ) -> AsyncIterator[Message | StreamChunk]:
-        """按路径策略执行一轮模型调用。
-
-        非流式策略产出单个 ``Message``；流式策略把 ``StreamChunk`` 原样
-        转发（文本增量由内核继续向上游 yield），最后产出组装好的
-        assistant ``Message``。异常重试由策略内部闭环。
-        """
-        if mode.streaming:
-            async for item in self._stream_round(mode, messages, iteration, ctx, runtime_context):
-                yield item
-        else:
-            async for item in self._chat_round(mode, messages, iteration, ctx, runtime_context):
-                yield item
-
-    async def _chat_round(
-        self,
-        mode: _LoopMode,
-        messages: list[Message],
-        iteration: int,
-        ctx: MiddlewareContext,
-        runtime_context: RunContext,
-    ) -> AsyncIterator[Message]:
-        """非流式策略：一轮 ``llm.chat``，中间件允许时重试后返回完整响应。"""
-        while True:
-            try:
-                yield await self._llm.chat(
-                    messages,
-                    tools=self._tool_definitions or None,
-                )
-                return
-            except Exception as exc:
-                if await self._middleware_manager.handle_exception(exc, ctx):
-                    runtime_context.emit("model_retry", iteration=iteration, error=str(exc))
-                    continue
-                raise mode.invocation_error(iteration, exc) from exc
-
-    async def _stream_round(
-        self,
-        mode: _LoopMode,
-        messages: list[Message],
-        iteration: int,
-        ctx: MiddlewareContext,
-        runtime_context: RunContext,
-    ) -> AsyncIterator[Message | StreamChunk]:
-        """流式策略：消费 ``stream_chat`` 并归并增量。
-
-        文本增量原样转发；工具调用增量按调用 ID（缺省按位置）归并，
-        args 字典逐块合并；重试时文本与工具调用增量都从头重新收集
-        （已转发给上游的文本无法撤回，与历史行为一致）。
-        """
-        text_parts: list[str] = []
-        tool_calls_by_key: dict[str, dict[str, Any]] = {}
-        # 同一轮内允许中间件决定重试；每次重试都重新收集本轮增量。
-        while True:
-            text_parts.clear()
-            tool_calls_by_key.clear()
-            try:
-                async for chunk in self._llm.stream_chat(
-                    messages,
-                    tools=self._tool_definitions or None,
-                ):
-                    # 文本增量立即向上游转发，调用方可以转成 SSE/WebSocket。
-                    if chunk.text:
-                        text_parts.append(chunk.text)
-                        yield chunk
-
-                    # 工具调用增量不是一次到达；必须按 ID/位置归并成完整调用。
-                    if chunk.is_tool_call and chunk.tool_calls:
-                        for call_index, tool_call in enumerate(chunk.tool_calls):
-                            key = str(tool_call.get("id") or f"index:{call_index}")
-                            current = tool_calls_by_key.setdefault(key, {})
-                            current.update(
-                                {
-                                    field: value
-                                    for field, value in tool_call.items()
-                                    if field != "args" and value is not None and value != ""
-                                }
-                            )
-                            args = tool_call.get("args")
-                            if isinstance(args, dict):
-                                current_args = current.setdefault("args", {})
-                                if isinstance(current_args, dict):
-                                    current_args.update(args)
-                                else:
-                                    current["args"] = dict(args)
-
-            except Exception as exc:
-                if await self._middleware_manager.handle_exception(exc, ctx):
-                    runtime_context.emit("model_retry", iteration=iteration, error=str(exc))
-                    continue
-                raise mode.invocation_error(iteration, exc) from exc
-            break
-
-        # 把所有流式增量组装成一条 assistant 消息，供后续循环/持久化使用。
-        yield assistant_message("".join(text_parts), tool_calls=list(tool_calls_by_key.values()))
 
     # ──────────────────────────────────────────────
     # 内部辅助方法
@@ -721,50 +580,6 @@ class ReActAgent:
             source=f"{usage.source}+char_estimate",
         )
 
-    @staticmethod
-    def _messages_from_checkpoint(state: dict[str, Any]) -> list[Message]:
-        """从 checkpoint 恢复内部消息，兼容 OpenAI tool-call 格式。"""
-        messages: list[Message] = []
-        # checkpoint 里存的是 message.to_dict()；这里反向恢复为内部 Message 对象。
-        for item in state.get("messages", []):
-            if not isinstance(item, dict):
-                continue
-            # 兼容两种历史格式：新的 Core 扁平格式和旧的 OpenAI function.call 格式。
-            tool_calls: list[dict[str, Any]] = []
-            for call in item.get("tool_calls", []) or []:
-                if not isinstance(call, dict):
-                    continue
-                function = call.get("function", {})
-                if isinstance(function, dict) and function:
-                    raw_args = function.get("arguments", "{}")
-                    try:
-                        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    except json.JSONDecodeError:
-                        args = {}
-                    name = function.get("name", call.get("name", ""))
-                else:
-                    # 新 checkpoint 使用 Core 内部扁平格式；兼容旧 OpenAI 快照。
-                    args = call.get("args", {})
-                    name = call.get("name", "")
-                tool_calls.append(
-                    {
-                        "id": call.get("id", ""),
-                        "type": "function",
-                        "name": name,
-                        "args": args if isinstance(args, dict) else {},
-                    }
-                )
-            messages.append(
-                Message(
-                    role=item.get("role", "user"),
-                    content=str(item.get("content") or ""),
-                    name=item.get("name"),
-                    tool_call_id=item.get("tool_call_id"),
-                    tool_calls=tool_calls,
-                )
-            )
-        return messages
-
     async def _save_checkpoint(
         self,
         thread_id: str,
@@ -817,11 +632,7 @@ class ReActAgent:
     @staticmethod
     def _tool_call_signatures(messages: list[Message]) -> list[str]:
         """按消息顺序提取完整工具调用签名序列。"""
-        return [
-            ReActAgent._tool_call_signature(call)
-            for message in messages
-            for call in message.tool_calls
-        ]
+        return [ReActAgent._tool_call_signature(call) for message in messages for call in message.tool_calls]
 
     def _assert_no_tool_loop(self, messages: list[Message], runtime_context: RunContext) -> None:
         """同一工具同一参数连续调用超过阈值时，直接终止本轮 Agent Loop。"""
@@ -844,46 +655,6 @@ class ReActAgent:
                 f"ReAct agent 检测到同一工具同一参数连续调用 {self._max_repeated_tool_calls} 次，已强制终止。"
             )
 
-    @staticmethod
-    def _maybe_suspend_on_retryable_result(
-        runtime_context: RunContext,
-        tool_call: dict[str, Any],
-        result: ToolResult,
-    ) -> bool:
-        """业务级挂起：工具显式返回 retryable/suspend 时，暂停 run 并保留上下文。"""
-        if result.success or not result.retryable:
-            return False
-        if result.metadata.get("suspend") is False:
-            return False
-
-        previous = runtime_context.state.get("pending_retry") or {}
-        retry_count = int(previous.get("retry_count", 0)) + 1
-        delay_seconds = max(0.0, float(result.metadata.get("retry_after_seconds", 1.0)))
-        next_retry_at = (
-            datetime.now(UTC) + timedelta(seconds=delay_seconds)
-        ).isoformat()
-
-        runtime_context.state["pending_retry"] = {
-            "tool_name": str(tool_call.get("name", "")),
-            "arguments": dict(tool_call.get("args") or {}),
-            "error_kind": result.error_kind,
-            "error": result.error,
-            "retry_count": retry_count,
-            "retry_after_seconds": delay_seconds,
-            "next_retry_at": next_retry_at,
-            "metadata": dict(result.metadata),
-        }
-        transition_run_status(runtime_context, "waiting_retry")
-        runtime_context.emit(
-            "run_waiting_retry",
-            tool_name=str(tool_call.get("name", "")),
-            retry_count=retry_count,
-            next_retry_at=next_retry_at,
-            error_kind=result.error_kind,
-            error=result.error,
-        )
-        return True
-
     async def _finish_run(
         self,
         runtime_context: RunContext,
@@ -892,10 +663,7 @@ class ReActAgent:
         **payload: Any,
     ) -> None:
         """设置终态并立即通知持久化回调，所有退出路径共用。"""
-        if (
-            runtime_context.status == "waiting_retry"
-            and status in {"completed", "failed"}
-        ):
+        if runtime_context.status == "waiting_retry" and status in {"completed", "failed"}:
             # 业务级挂起是可恢复状态，不应被普通终态覆盖。
             return
         if runtime_context.status != status:
@@ -916,234 +684,6 @@ class ReActAgent:
                 runtime_context.thread_id,
                 runtime_context.run_id,
             )
-
-    # 工具执行细节
-    async def _execute_tools(
-        self,
-        tool_calls: list[dict[str, Any]],
-        messages: list[Message],
-        ctx: MiddlewareContext,
-        runtime_context: RunContext | None = None,
-    ) -> list[Message]:
-        """按优先级分批执行工具；高优先级失败会阻断更低优先级工具。"""
-
-        # 并发工具的执行结果必须按原始调用顺序回填，不能按完成先后顺序回填。
-        success_by_index: dict[int, bool] = {}
-        ordered_results: dict[int, Message] = {}
-        completed_indices: set[int] = set()
-        progress_messages: list[Message] = []
-        # direct_to_client 结果收集：声明"直接给客户端、跳过 LLM"的工具结果。
-        direct_results: dict[int, ToolResult] = {}
-
-        # 单个工具的完整执行链：事件 -> before_tool -> 执行 -> after_tool。
-        async def execute_one(index: int, tc: dict[str, Any]) -> Message:
-            tool_ctx = MiddlewareContext(
-                messages=list(messages),
-                iteration=ctx.iteration,
-                tool_name=tc["name"],
-                tool_args=tc.get("args", {}),
-                llm_response=ctx.llm_response,
-                metadata=dict(ctx.metadata),
-                emit=runtime_context.emit if runtime_context is not None else ctx.emit,
-                run_context=runtime_context,
-            )
-            if runtime_context is not None:
-                runtime_context.emit(
-                    "tool_started",
-                    tool_name=tc["name"],
-                    tool_call_id=tc.get("id"),
-                    arguments=tool_ctx.tool_args,
-                )
-
-            mw_result = await self._middleware_manager.execute_before_tool(tool_ctx)
-            if mw_result.action == MiddlewareAction.STOP:
-                logger.warning("中间件阻止工具 %s 执行", tc["name"])
-                result = f"[工具 {tc['name']} 被阻止执行]"
-                tool_ctx.metadata["tool_success"] = False
-                success_by_index[index] = False
-                if runtime_context is not None:
-                    runtime_context.emit(
-                        "tool_finished",
-                        tool_name=tc["name"],
-                        tool_call_id=tc.get("id"),
-                        success=False,
-                        result={"error_kind": "approval", "error": result},
-                    )
-            else:
-                operation_id = self._tool_operation_id(runtime_context, tc, index)
-                structured_result = await self._tool_executor.execute_result(
-                    tc["name"],
-                    tc.get("args", {}),
-                    operation_id=operation_id,
-                )
-                result = structured_result.to_text()
-                # 通用动作透传：工具可在 metadata.client_actions 中声明浏览器动作，
-                # Runtime 只按字典原样收集，不理解任何业务语义（低空实体留在应用层）。
-                declared_actions = structured_result.metadata.get("client_actions")
-                if (
-                    isinstance(declared_actions, list)
-                    and declared_actions
-                    and runtime_context is not None
-                ):
-                    existing_actions = runtime_context.state.get("client_actions")
-                    if not isinstance(existing_actions, list):
-                        existing_actions = []
-                        runtime_context.state["client_actions"] = existing_actions
-                    existing_actions.extend(
-                        action for action in declared_actions if isinstance(action, dict)
-                    )
-                tool_ctx.metadata["tool_success"] = structured_result.success
-                success_by_index[index] = structured_result.success
-                if structured_result.direct_to_client and structured_result.success:
-                    direct_results[index] = structured_result
-                if runtime_context is not None:
-                    runtime_context.emit(
-                        "tool_finished",
-                        tool_name=tc["name"],
-                        tool_call_id=tc.get("id"),
-                        success=structured_result.success,
-                        result=structured_result.to_dict(),
-                    )
-                    self._maybe_suspend_on_retryable_result(
-                        runtime_context,
-                        tc,
-                        structured_result,
-                    )
-
-            tool_ctx.tool_result = result
-            await self._middleware_manager.execute_after_tool(tool_ctx)
-            return tool_message(
-                content=result,
-                tool_call_id=tc["id"],
-                name=tc["name"],
-            )
-
-        # 工具异常不直接打断整批并发；转成失败 tool_message 让模型看到错误。
-        async def execute_indexed(index: int, tool_call: dict[str, Any]) -> tuple[int, Message]:
-            try:
-                return index, await execute_one(index, tool_call)
-            except ToolOperationUncertainError:
-                raise
-            except Exception as exc:
-                success_by_index[index] = False
-                error_text = str(exc)
-                logger.exception(
-                    "工具 %s 的执行链异常",
-                    tool_call["name"],
-                    exc_info=(type(exc), exc, exc.__traceback__),
-                )
-                content = f"[工具 {tool_call['name']} 执行异常] {error_text}"
-                outcome = tool_message(
-                    content=content,
-                    tool_call_id=tool_call["id"],
-                    name=tool_call["name"],
-                )
-                if runtime_context is not None:
-                    runtime_context.emit(
-                        "tool_finished",
-                        tool_name=tool_call["name"],
-                        tool_call_id=tool_call.get("id"),
-                        success=False,
-                        result={"error_kind": "execution", "error": error_text},
-                    )
-                return index, outcome
-
-        # 一个可并发批次；每个子批次完成后立即持久化未完成工具，便于断点恢复。
-        async def run_batch(batch: list[tuple[int, dict[str, Any]]]) -> None:
-            tasks = [
-                asyncio.create_task(execute_indexed(index, tool_call))
-                for index, tool_call in batch
-            ]
-            try:
-                for completed in asyncio.as_completed(tasks):
-                    index, outcome = await completed
-                    ordered_results[index] = outcome
-                    progress_messages.append(outcome)
-                    completed_indices.add(index)
-                    if runtime_context is not None:
-                        pending = [
-                            tool_call
-                            for pending_index, tool_call in enumerate(tool_calls)
-                            if pending_index not in completed_indices
-                        ]
-                        if pending:
-                            await self._persist_tool_progress(
-                                runtime_context,
-                                [*messages, *progress_messages],
-                                pending,
-                            )
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        def priority_of(index: int, tool_call: dict[str, Any]) -> int:
-            # tool_executor 类型为 ToolExecutor，spec_for 恒存在，无需 getattr 防御。
-            spec = self._tool_executor.spec_for(tool_call["name"])
-            return spec.priority if spec is not None else 100
-
-        # 先按工具 spec.priority 分层；数字小的优先级更高。
-        priority_entries = [
-            (priority_of(index, tool_call), index, tool_call)
-            for index, tool_call in enumerate(tool_calls)
-        ]
-        priorities = sorted({priority for priority, _, _ in priority_entries})
-
-        # 逐层执行。只要更高优先级层有失败，后续所有低优先级工具都短路为阻断结果。
-        for priority in priorities:
-            batch = [
-                (index, tool_call)
-                for entry_priority, index, tool_call in priority_entries
-                if entry_priority == priority
-            ]
-            blocked = any(success is False for success in success_by_index.values())
-            if blocked:
-                for index, tool_call in batch:
-                    content = f"[工具 {tool_call['name']} 被更高优先级工具失败阻断]"
-                    ordered_results[index] = tool_message(
-                        content=content,
-                        tool_call_id=tool_call["id"],
-                        name=tool_call["name"],
-                    )
-                    success_by_index[index] = False
-                    progress_messages.append(ordered_results[index])
-                    completed_indices.add(index)
-                    if runtime_context is not None:
-                        runtime_context.emit(
-                            "tool_finished",
-                            tool_name=tool_call["name"],
-                            tool_call_id=tool_call.get("id"),
-                            success=False,
-                            result={
-                                "error_kind": "priority_gate",
-                                "error": content,
-                            },
-                        )
-                continue
-
-            # 并行策略再把同一优先级拆成多个子批次，控制最大并发数。
-            for sub_batch in self._parallel_policy.split(batch):
-                await run_batch(sub_batch)
-
-        messages.extend(ordered_results[index] for index in range(len(tool_calls)))
-        # 有 direct_to_client 结果时，把第一个写回 ctx.metadata 供调用方短路 LLM 生成。
-        if direct_results:
-            first = direct_results[min(direct_results)]
-            ctx.metadata["_direct_to_client_result"] = first.to_dict()
-        return messages
-
-    def _tool_operation_id(
-        self,
-        runtime_context: RunContext | None,
-        tool_call: dict[str, Any],
-        index: int,
-    ) -> str:
-        """为一次工具调用生成恢复期间稳定的操作号。"""
-        run_id = runtime_context.run_id if runtime_context is not None else self._thread_id
-        call_id = str(tool_call.get("id") or f"index-{index}")
-        iteration = runtime_context.iteration if runtime_context is not None else 0
-        return f"{run_id}:iteration:{iteration}:tool:{call_id}"
 
     async def _persist_tool_progress(
         self,

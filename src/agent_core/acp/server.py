@@ -10,7 +10,8 @@ import asyncio
 import json
 import sys
 import uuid
-from typing import TextIO
+from collections.abc import Awaitable, Callable
+from typing import TextIO, cast
 
 from agent_core.acp.types import (
     AcpBackend,
@@ -202,7 +203,11 @@ class AcpStdioServer:
 
     async def _replay_session(self, session: AcpSession) -> None:
         """调用 Backend 的可选历史回放能力。"""
-        replay = getattr(self._backend, "replay_session", None)
+        # getattr 动态分发返回 object，显式标注协程回调类型供类型检查器识别。
+        replay = cast(
+            "Callable[..., Awaitable[None]] | None",
+            getattr(self._backend, "replay_session", None),
+        )
         if callable(replay):
             await replay(
                 session,

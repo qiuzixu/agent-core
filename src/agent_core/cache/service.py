@@ -104,14 +104,14 @@ class CacheService:
 
             async def run_loader() -> T:
                 try:
-                    value = loader()
-                    if inspect.isawaitable(value):
-                        value = await value
+                    result = loader()
+                    if inspect.isawaitable(result):
+                        result = await result
 
                     # loader 返回 None 时只返回，不写缓存，避免把“无数据”当成有效缓存。
-                    if value is not None:
-                        await self.set(key, value, ttl_seconds=ttl_seconds)
-                    return value
+                    if result is not None:
+                        await self.set(key, result, ttl_seconds=ttl_seconds)
+                    return cast("T", result)
                 finally:
                     # 无论成功、失败还是取消，都要清理进行中的任务。
                     async with self._inflight_lock:

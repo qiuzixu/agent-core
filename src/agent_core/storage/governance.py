@@ -246,8 +246,10 @@ class PostgresWorkflowIdempotencyStore(WorkflowIdempotencyStore):
     async def initialize(self) -> None:
         import asyncpg
 
-        self._pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=5)
-        await self._pool.execute(
+        # 用局部变量持有 pool，避免 Optional 属性访问误报。
+        pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=5)
+        self._pool = pool
+        await pool.execute(
             """
             CREATE TABLE IF NOT EXISTS workflow_idempotency_keys (
                 key TEXT PRIMARY KEY,
@@ -475,8 +477,10 @@ class PostgresSessionEventStore(SessionEventStore):
     async def initialize(self) -> None:
         import asyncpg
 
-        self._pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=5)
-        await self._pool.execute(
+        # 用局部变量持有 pool，避免 Optional 属性访问误报。
+        pool = await asyncpg.create_pool(self._dsn, min_size=1, max_size=5)
+        self._pool = pool
+        await pool.execute(
             """
             CREATE TABLE IF NOT EXISTS session_events (
                 event_id TEXT PRIMARY KEY,
@@ -489,7 +493,7 @@ class PostgresSessionEventStore(SessionEventStore):
             )
             """
         )
-        await self._pool.execute(
+        await pool.execute(
             "CREATE INDEX IF NOT EXISTS idx_session_events_thread ON session_events(thread_id, created_at)"
         )
 

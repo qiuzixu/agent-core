@@ -58,6 +58,11 @@ Agent Core 是一套零外部平台绑定的手写 Agent 运行时内核。
 - 后台 retry scheduler：`AgentRuntime.resume_due_retries()` 可唤醒到点任务；可选 `start_retry_scheduler()` 提供内置轮询；
 - 上下文超长后压缩并重试模型调用。
 
+ReAct 的实现按职责分布在 `runtime/react.py`（公共入口、共享循环和 Run 生命周期）、
+`runtime/react_model.py`（普通/流式模型调用与增量归并）、`runtime/react_tools.py`
+（工具优先级、并发执行和结果回填）、`runtime/react_checkpoint.py`（旧版与当前 checkpoint
+消息解码）。公共 `ReActAgent` 构造和运行接口不变。
+
 `AgentRuntime` 在 Agent Loop 外提供 Run 生命周期：
 
 - 创建后台 Run 或同步等待 Run；

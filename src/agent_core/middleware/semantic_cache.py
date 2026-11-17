@@ -26,7 +26,8 @@ import re
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any, Literal
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal, cast
 
 from agent_core.documents import Document
 from agent_core.middleware.base import (
@@ -266,7 +267,11 @@ class SemanticCacheMiddleware(Middleware):
         async with self._vector_lock:
             if self._vector_ready:
                 return
-            initialize = getattr(self._config.vector_store, "initialize", None)
+            # getattr 动态分发返回 object，显式标注协程回调类型。
+            initialize = cast(
+                "Callable[..., Awaitable[None]] | None",
+                getattr(self._config.vector_store, "initialize", None),
+            )
             if callable(initialize):
                 await initialize()
             self._vector_ready = True
