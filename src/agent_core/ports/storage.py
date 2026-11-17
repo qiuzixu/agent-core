@@ -211,4 +211,4 @@ class ToolOperationStore(Protocol):
     ) -> None: ...
 
     async def release(self, operation_id: str) -> None:
-        """执行失败时释放未完成的操作认领。"""
+        """仅在确认没有外部副作用时释放未完成的操作认领。"""

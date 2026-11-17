@@ -35,6 +35,14 @@ class ToolExecutionError(AgentError):
     """工具执行错误。"""
 
 
+class ToolOperationUncertainError(ToolExecutionError):
+    """非幂等工具结果未知，需要核对外部副作用。"""
+
+    def __init__(self, operation_id: str) -> None:
+        super().__init__(f"工具操作 {operation_id} 的结果未知，需核对外部结果后调用 reconcile()")
+        self.operation_id = operation_id
+
+
 class StateMachineError(AgentError):
     """状态机错误。"""
 

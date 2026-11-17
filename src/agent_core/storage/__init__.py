@@ -59,6 +59,7 @@ from agent_core.storage.outbox import (
     MemoryToolOperationStore,
     SqliteEventOutbox,
     SqliteToolOperationStore,
+    ToolOperationUncertainError,
 )
 from agent_core.storage.runtime import (
     MemoryRuntimeStore,
@@ -128,6 +129,7 @@ __all__ = [
     "SqliteWorkflowExecutionStore",
     "SqliteEventOutbox",
     "SqliteToolOperationStore",
+    "ToolOperationUncertainError",
     "WorkflowConcurrencyError",
     "WorkflowExecution",
     "WorkflowExecutionStore",

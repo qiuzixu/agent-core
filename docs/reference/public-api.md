@@ -46,6 +46,7 @@
 | `ToolSpec` / `ToolRegistry` / `ToolExecutor` | 工具声明、注册和执行；非幂等工具支持稳定操作号和结果去重 |
 | `ToolResult` | 标准化执行结果，包含可恢复的 `operation_id` |
 | `ToolOperationStore` / `MemoryToolOperationStore` / `SqliteToolOperationStore` | 非幂等工具操作结果缓存协议与默认实现 |
+| `ToolOperationUncertainError` | 外部副作用结果未知时停止自动执行，需核对后恢复 |
 | `McpToolCaller` / `McpToolClient` | MCP 客户端协议与 stdio 实现 |
 | `SkillLoader` / `SkillRegistry` | Skill 校验、加载和激活 |
 | `SkillSpec` / `SkillToolSpec` / `SkillActivation` | Skill 值对象 |

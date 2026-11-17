@@ -60,7 +60,15 @@ Core 不绑定配置框架，也不自动读取 `.env`。工厂通过属性访�
 
 非幂等工具必须在执行时携带稳定 `operation_id`。ReAct 会自动使用 `run_id` 与模型的
 `tool_call_id` 组合生成；自定义调用方应在重试和恢复期间复用同一个操作号，并注入
-`ToolOperationStore` 保存成功结果。
+`ToolOperationStore` 保存成功结果。自定义存储必须提供原子 `claim()`；缺少该方法时，
+`ToolExecutor` 拒绝执行非幂等工具。
+SQLite 后端可用 `stale_after_seconds` 设置认领过期时间，应大于工具正常执行上限。
+过期操作不会自动重跑：再次认领或调用 `inspect(operation_id)` 时转为 `uncertain`，
+核对外部系统后调用
+`reconcile(operation_id, ToolResult(...))` 写入已确认结果。确认未产生副作用时可写入失败结果；
+后续若需重新尝试，必须使用新的操作号。无法确认外部结果时保持 `uncertain`，避免重复副作用。
+`ToolExecutor` 遇到未知结果会抛出 `ToolOperationUncertainError`；ReAct 会停止当前 Run，
+核对并写入结果后，可从原 Checkpoint 恢复，不会让模型直接生成新的工具调用。
 
 ## 存储工厂
 

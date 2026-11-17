@@ -142,7 +142,8 @@ Skill 层已经实现：
 - 必填参数及基础类型校验；
 - 同步和异步工具统一调用；
 - 工具超时、异常包装和结构化 `ToolResult`（`error_kind` 区分参数错误、超时、审批、权限拒绝、执行失败等）；
-- 非幂等工具必须提供稳定 `operation_id`；可注入 `ToolOperationStore`，恢复/重试时复用成功结果；
+- 非幂等工具必须提供稳定 `operation_id` 并注入支持原子 `claim()` 的 `ToolOperationStore`，恢复/重试时复用已确认结果；
+- SQLite 操作认领过期后进入结果未知状态，不会自动重做外部副作用；核对后可用 `reconcile()` 写入结果；
 - 多个工具调用并发执行；
 - 工具定义转换为模型 Tool Calling 格式。
 
@@ -531,7 +532,7 @@ Checkpoint、状态机和 Middleware。上层 API 可以据此统一映射 HTTP 
 | 能力 | 模块位置 | 说明 |
 | --- | --- | --- |
 | 稳定工具操作号 | `protocol/runtime.py`、`tools/executor.py`、`runtime/react.py` | ReAct 以 `run_id + tool_call_id` 生成稳定 `operation_id`；非幂等工具缺少操作号时拒绝执行。 |
-| 工具结果去重 | `ports/storage.py`、`storage/outbox.py` | `ToolOperationStore` 提供 Memory/SQLite 实现；同一操作号和参数只执行一次，参数漂移会失败。 |
+| 工具结果去重 | `ports/storage.py`、`storage/outbox.py` | `ToolOperationStore` 提供 Memory/SQLite 实现；同一操作号和参数复用已确认结果，参数漂移会失败。SQLite 过期认领转为 `uncertain`，需核对并调用 `reconcile()`；旧执行者不得覆盖终态。 |
 | 事件 Outbox | `ports/storage.py`、`storage/outbox.py`、`runtime/service.py` | Run 事件先进入 Outbox，Sink 成功后确认；失败事件保留待后续重试，支持 Memory/SQLite。 |
 | PostgreSQL 任务迁移锁 | `tasks/postgres.py` | 任务表 DDL 与 fencing token 迁移使用事务 advisory lock 和 schema version，避免多 Worker 同时启动竞态。 |
 

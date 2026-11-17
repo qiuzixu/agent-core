@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+from agent_core.errors import ToolOperationUncertainError
 from agent_core.ports.storage import ToolOperationStore
 from agent_core.protocol.runtime import ToolResult
 
@@ -254,6 +255,19 @@ class ToolExecutor:
                 retryable=True,
                 operation_id=operation_id,
             )
+        if (
+            spec is not None
+            and not spec.idempotent
+            and self._operation_store is not None
+            and not callable(getattr(self._operation_store, "claim", None))
+        ):
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                error="非幂等工具的 ToolOperationStore 必须支持原子 claim()",
+                error_kind="execution",
+                operation_id=operation_id,
+            )
         if spec is not None:
             schema_error = self._validate_arguments(spec, arguments)
             if schema_error:
@@ -313,6 +327,26 @@ class ToolExecutor:
         )
         operation_claimed = False
         operation_saving = False
+        operation_uncertain = False
+
+        async def settle_failed_operation() -> None:
+            nonlocal operation_claimed, operation_uncertain
+            if not operation_claimed or operation_saving or self._operation_store is None:
+                return
+            if spec is not None and not spec.idempotent:
+                mark_uncertain = getattr(self._operation_store, "mark_uncertain", None)
+                if callable(mark_uncertain):
+                    await mark_uncertain(
+                        operation_id or "", tool_name=tool_name, arguments_hash=arguments_hash
+                    )
+                operation_uncertain = True
+                operation_claimed = False
+                return
+            release = getattr(self._operation_store, "release", None)
+            if callable(release):
+                await release(operation_id or "")
+            operation_claimed = False
+
         _start_time = time.monotonic()
         try:
             logger.debug("Executing tool: %r with args: %s", tool_name, arguments)
@@ -375,10 +409,9 @@ class ToolExecutor:
                     )
                     operation_saving = False
                 elif operation_claimed:
-                    release = getattr(self._operation_store, "release", None)
-                    if callable(release):
-                        await release(operation_id or "")
-                    operation_claimed = False
+                    await settle_failed_operation()
+                    if operation_uncertain:
+                        raise ToolOperationUncertainError(operation_id or "")
                 return outcome
 
             if operation_lock is None:
@@ -393,10 +426,9 @@ class ToolExecutor:
             return outcome
 
         except TimeoutError:
-            if operation_claimed and not operation_saving:
-                release = getattr(self._operation_store, "release", None)
-                if callable(release):
-                    await release(operation_id or "")
+            await settle_failed_operation()
+            if operation_uncertain or (operation_saving and spec is not None and not spec.idempotent):
+                raise ToolOperationUncertainError(operation_id or "") from None
             self._record_usage(tool_name, time.monotonic() - _start_time, success=False)
             logger.warning("Tool %r timed out", tool_name)
             return ToolResult(
@@ -406,11 +438,15 @@ class ToolExecutor:
                 error_kind="timeout",
                 retryable=True,
             )
+        except asyncio.CancelledError:
+            await settle_failed_operation()
+            raise
+        except ToolOperationUncertainError:
+            raise
         except Exception as exc:
-            if operation_claimed and not operation_saving:
-                release = getattr(self._operation_store, "release", None)
-                if callable(release):
-                    await release(operation_id or "")
+            await settle_failed_operation()
+            if operation_uncertain or (operation_saving and spec is not None and not spec.idempotent):
+                raise ToolOperationUncertainError(operation_id or "") from exc
             self._record_usage(tool_name, time.monotonic() - _start_time, success=False)
             logger.warning("Tool %r raised exception: %s", tool_name, exc, exc_info=True)
             return ToolResult(

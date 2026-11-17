@@ -41,6 +41,7 @@ from agent_core.compaction.region import estimate_input_tokens
 from agent_core.errors import (
     ModelInvocationError,
     ModelOutputValidationError,
+    ToolOperationUncertainError,
 )
 from agent_core.middleware import (
     Middleware,
@@ -1021,6 +1022,8 @@ class ReActAgent:
         async def execute_indexed(index: int, tool_call: dict[str, Any]) -> tuple[int, Message]:
             try:
                 return index, await execute_one(index, tool_call)
+            except ToolOperationUncertainError:
+                raise
             except Exception as exc:
                 success_by_index[index] = False
                 error_text = str(exc)
