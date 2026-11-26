@@ -540,3 +540,6 @@ AgentTaskRetryScheduler（可选）
 | 2026-11-10 | ACP 会话恢复与事件关联修复 | 权限响应兼容嵌套 `outcome`；ReAct 工具事件透传稳定的 `tool_call_id`；新增可选 `AcpSessionReplayer` 和 `user_message_chunk` 回放，Vanilla 恢复会话时回放持久化历史。Core 仍只承载通用协议与回放端口，模块边界和依赖方向不变。 |
 | 2026-11-17 | 非幂等工具未知结果恢复 | SQLite 操作记录增加认领过期时间；过期 `running` 进入 `uncertain`，外部结果核对后由 `reconcile()` 写入终态。失败或超时不再自动释放非幂等操作认领，旧执行者不能覆盖核对结果。属于 Tools/Storage 内部可靠性修复，依赖方向不变。 |
 | 2026-11-17 | ReAct 内部职责拆分 | `react.py` 保留公共入口和共享循环；模型轮次、工具批处理及 checkpoint 消息解码分别移入 `react_model.py`、`react_tools.py`、`react_checkpoint.py`。公共 API、运行状态和持久化格式不变；仅新增 Runtime 包内单向依赖。 |
+| 2026-11-25 | 存档发现、跨存档搜索与实体键索引 | 新增 `ports/spill.py` 通用归属与存档契约、`storage/spill.py` 进程内默认实现；`compaction/spill.py` 改为兼容入口。压缩域调用通用存储，`SpillRetrievalMiddleware` 在模型调用前瘦身结果并重建目录，模型通过目录、跨存档文本搜索或精确实体键定位快照。业务键提取与请求绑定留在宿主，Core 不包含业务语义。具体边界判定记录在工作区 `docs/spill检索能力边界判定.md`；两端按各自技术栈接线。 |
+| 2026-11-25 | Spill 主题发现扩展 | `ports/spill.py` 增加通用 `SpillMetadata`；宿主向默认存储注入元数据投影器，原文和发现线索共用访问范围与生命周期。存档搜索增加分类/主题/别名/来源筛选及元数据文本匹配，输出实际命中字段。分类词表和摘要规则留在宿主的 Spill 投影模块，Core 不增加业务依赖；未扩展知识库或业务执行链路。 |
+| 2026-11-25 | Spill 持久存储与失败保护 | `storage/spill_sqlite.py` 新增通用 `SqliteSpillStore`，复用规整与搜索语义，通过 SQLite 事务提交正文、归属与索引；目录分页不读取全量正文，重放相同工具调用复用引用。持久容量满时拒绝新增，保留既有记录；存档失败时 pruner 保留完整原文。应用双端默认装配各自持久实现，项目配置和业务投影留在应用；Core 公共端口与依赖方向不变。 |

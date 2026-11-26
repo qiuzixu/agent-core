@@ -1,4 +1,4 @@
-"""超长工具输出瘦身（P3，纯函数、无 IO）。
+"""超长工具输出瘦身与可恢复存档。
 
 压缩是"整段历史 → 摘要"，粒度粗；但真正挤爆窗口的往往是几条超长工具
 输出（Cesium 场景列表、航线 JSON、批量查询结果）。这些内容通常头部是
@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -22,6 +24,8 @@ from agent_core.protocol.messages import Message
 
 if TYPE_CHECKING:
     from agent_core.compaction.spill import SpillStore
+
+logger = logging.getLogger(__name__)
 
 # 被省略内容处的替换标记；显式写明省略量，避免模型误以为结果本就如此
 PRUNE_MARKER = "\n\n…[工具输出已瘦身，中间省略 {dropped} 字符]…\n\n"
@@ -63,11 +67,14 @@ def prune_text(
     config: PruneConfig,
     *,
     spill_store: SpillStore | None = None,
+    source: str = "",
+    query: str = "",
+    call_id: str = "",
 ) -> str:
     """按阈值截断单段文本；未超阈值时原样返回。
 
     如果注入了 spill_store，被截断的完整内容会存入 store，标记里带上
-    spill_id 供模型回读；store 不接受（超限）时退回纯截断标记。
+    spill_id 供模型回读；配置了 store 但保存失败时保留原文。
     """
     if len(text) <= config.threshold_chars:
         return text
@@ -79,9 +86,15 @@ def prune_text(
         return text
 
     if spill_store is not None:
-        spill_id = spill_store.put(text)
+        try:
+            spill_id = spill_store.put(text, source=source, query=query, call_id=call_id)
+        except Exception:
+            logger.warning("工具结果存档异常，保留完整原文")
+            return text
         if spill_id is not None:
             return f"{head}{PRUNE_MARKER_SPILL.format(dropped=dropped, spill_id=spill_id)}{tail}"
+        logger.warning("工具结果未能存档，保留完整原文")
+        return text
 
     return f"{head}{PRUNE_MARKER.format(dropped=dropped)}{tail}"
 
@@ -105,11 +118,23 @@ def prune_tool_results(
     """
     pruned_count = 0
     result: list[Message] = []
+    calls = {str(call.get("id", "")): call for message in messages for call in message.tool_calls}
     for message in messages:
         if message.role != "tool" or not message.content:
             result.append(message)
             continue
-        shorter = prune_text(message.content, config, spill_store=spill_store)
+        if message.name in {"read_spilled_content", "list_spill_archives", "search_spill_archives"}:
+            result.append(message)
+            continue
+        call = calls.get(str(message.tool_call_id or ""), {})
+        shorter = prune_text(
+            message.content,
+            config,
+            spill_store=spill_store,
+            source=message.name or str(call.get("name", "")),
+            query=json.dumps(call.get("args", {}), ensure_ascii=False, default=str),
+            call_id=str(message.tool_call_id or ""),
+        )
         if len(shorter) < len(message.content):
             result.append(replace(message, content=shorter))
             pruned_count += 1

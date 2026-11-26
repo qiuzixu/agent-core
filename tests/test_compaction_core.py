@@ -199,13 +199,12 @@ class TestPruner(unittest.TestCase):
         self.assertEqual(store.get(spill_id), text)
         self.assertIn(PRUNE_MARKER_SPILL.format(dropped=200, spill_id=spill_id).strip(), pruned)
 
-    def test_prune_falls_back_when_spill_rejects_oversized_entry(self) -> None:
+    def test_prune_keeps_original_when_spill_rejects_oversized_entry(self) -> None:
         store = SpillStore(max_chars_per_entry=10)
         text = "H" * 20 + "M" * 200 + "T" * 10
         pruned = prune_text(text, self.config, spill_store=store)
-        # 超限条目不存入，标记退化为纯截断标记。
-        self.assertNotIn("spill-", pruned)
-        self.assertIn("省略 200 字符", pruned)
+        # 保存失败时完整保留，不能生成无法恢复的截断结果。
+        self.assertEqual(pruned, text)
         self.assertEqual(len(store), 0)
 
     def test_prune_config_rejects_invalid_budget(self) -> None:
